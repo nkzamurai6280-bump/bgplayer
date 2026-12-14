@@ -33,16 +33,15 @@ button:focus-visible,input:focus-visible,label:focus-within{outline:3px solid va
 .add input{position:absolute;opacity:0;width:1px;height:1px}
 .bar .count{margin-left:auto;color:var(--mute);font-size:.85rem}
 ol{list-style:none;margin:0;padding:0 12px 24px;overflow:auto;flex:1}
-li{display:flex;align-items:center;gap:5px;border-bottom:1px solid var(--line);padding:4px 0}
-li.dragging{opacity:.45}
-li.drop-target{border-top:3px solid var(--acc)}
+li{display:flex;align-items:center;gap:6px;border-bottom:1px solid var(--line);padding:4px 0}
 li .t{flex:1;text-align:left;border:0;border-radius:10px;padding:10px 8px;overflow-wrap:anywhere;min-height:48px}
 li.cur .t{color:var(--acc);font-weight:700}
-li .move{min-width:38px;width:38px;padding:0;border:0;color:var(--mute);font-size:1.05rem}
-li .move:disabled{opacity:.25;cursor:default}
-li .x{border:0;color:var(--mute);min-width:38px;width:38px;padding:0}
-.drag-hint{padding:0 20px 8px;color:var(--mute);font-size:.78rem}
+li .move{min-width:58px;min-height:44px;padding:0 8px;border-radius:12px;font-size:.82rem;font-weight:600}
+li .move:disabled{opacity:.35;cursor:not-allowed}
+li .x{border:0;color:var(--mute);min-width:44px}
+.queue-status{padding:4px 20px 10px;color:var(--mute);font-size:.82rem}
 .empty{color:var(--mute);text-align:center;padding:32px 20px}
+@media(max-width:380px){li{gap:3px}li .move{min-width:48px;font-size:.76rem;padding:0 5px}li .t{padding-inline:5px}}
 </style>
 </head>
 <body>
@@ -69,7 +68,7 @@ li .x{border:0;color:var(--mute);min-width:38px;width:38px;padding:0}
   <button id="clear">すべて削除</button>
   <span class="count" id="count"></span>
 </div>
-<div class="drag-hint">曲の順番は「↑」「↓」で変更できます。PCでは曲をドラッグして並べ替えもできます。</div>
+<div class="queue-status" id="queueStatus" role="status" aria-live="polite" aria-atomic="true"></div>
 <ol id="list" aria-label="再生キュー"></ol>
 <audio id="audio" preload="auto" playsinline></audio>
 
@@ -80,46 +79,61 @@ let tracks = [], idx = -1, url = null, shuffle = false, loop = false;
 
 /* ---- IndexedDB: ファイルを端末内に保存して再起動後も残す ---- */
 const dbp = new Promise((res, rej) => {
-  const r = indexedDB.open('tape-queue', 1);
-  r.onupgradeneeded = () => r.result.createObjectStore('tracks', { keyPath: 'id', autoIncrement: true });
+  const r = indexedDB.open('tape-queue', 2);
+  r.onupgradeneeded = () => {
+    const db = r.result;
+    if (!db.objectStoreNames.contains('tracks')) db.createObjectStore('tracks', { keyPath: 'id', autoIncrement: true });
+    if (!db.objectStoreNames.contains('settings')) db.createObjectStore('settings', { keyPath: 'key' });
+  };
   r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
 });
-const tx = async (mode, fn) => { const db = await dbp; return new Promise((res, rej) => {
-  const t = db.transaction('tracks', mode), q = fn(t.objectStore('tracks'));
-  t.oncomplete = () => res(q && q.result); t.onerror = () => rej(t.error); }); };
+const tx = async (storeName, mode, fn) => { const db = await dbp; return new Promise((res, rej) => {
+  const t = db.transaction(storeName, mode), q = fn(t.objectStore(storeName));
+  t.oncomplete = () => res(q && q.result); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error || new Error('IndexedDB transaction aborted')); }); };
 
+async function saveOrder(){
+  // 音声Blobには触れず、IDの配列だけを小さな設定レコードとして保存する
+  const ids = tracks.map(track => track.id);
+  try { await tx('settings', 'readwrite', s => s.put({ key: 'queueOrder', ids })); }
+  catch(e) { console.warn('並び順を保存できませんでした', e); }
+}
 async function load(){
   try {
-    tracks = (await tx('readonly', s => s.getAll())) || [];
-    tracks.sort((a,b) => (a.order ?? a.id) - (b.order ?? b.id));
-    await saveOrder();
-  } catch(e){ tracks = []; }
-  render();
-}
-async function saveOrder(){
-  try {
-    await tx('readwrite', s => {
-      tracks.forEach((track, i) => {
-        track.order = i;
-        s.put(track);
+    tracks = (await tx('tracks', 'readonly', s => s.getAll())) || [];
+    const saved = await tx('settings', 'readonly', s => s.get('queueOrder'));
+    if (saved && Array.isArray(saved.ids)) {
+      const rank = new Map(saved.ids.map((id, i) => [id, i]));
+      tracks.sort((a, b) => {
+        const ai = rank.has(a.id) ? rank.get(a.id) : Number.MAX_SAFE_INTEGER;
+        const bi = rank.has(b.id) ? rank.get(b.id) : Number.MAX_SAFE_INTEGER;
+        return ai - bi || a.id - b.id;
       });
-    });
-  } catch(e) { console.warn('並び順を保存できませんでした', e); }
+    } else {
+      // v1で保存されたorder値があれば引き継ぐ。なければ追加順(ID順)。
+      tracks.sort((a, b) => (a.order ?? a.id) - (b.order ?? b.id));
+      await saveOrder();
+    }
+    // ブラウザが許可する場合、サイトデータの自動消去を避ける永続ストレージを要求
+    if (navigator.storage && navigator.storage.persist) {
+      navigator.storage.persist().catch(() => {});
+    }
+  } catch(e){ tracks = []; console.error(e); }
+  render();
 }
 
 $('file').addEventListener('change', async e => {
   for (const f of e.target.files) {
-    const rec = { name: f.name.replace(/\.[^.]+$/, ''), blob: f, order: tracks.length };
-    try { rec.id = await tx('readwrite', s => s.add(rec)); } catch(_) { rec.id = Date.now() + Math.random(); }
+    const rec = { name: f.name.replace(/\.[^.]+$/, ''), blob: f };
+    try { rec.id = await tx('tracks', 'readwrite', s => s.add(rec)); } catch(_) { rec.id = Date.now() + Math.random(); }
     tracks.push(rec);
   }
-  e.target.value = ''; render();
+  e.target.value = ''; await saveOrder(); render();
   if (idx < 0 && tracks.length) go(0, false);
 });
 
 async function removeAt(i){
   const [r] = tracks.splice(i, 1);
-  try { await tx('readwrite', s => s.delete(r.id)); } catch(_) {}
+  try { await tx('tracks', 'readwrite', s => s.delete(r.id)); } catch(_) {}
   if (i === idx) {
     audio.pause(); audio.removeAttribute('src'); idx = -1;
     if (tracks.length) go(Math.min(i, tracks.length - 1), false);
@@ -128,21 +142,27 @@ async function removeAt(i){
   await saveOrder();
   render();
 }
-
-async function moveTrack(from, to){
-  if (from < 0 || to < 0 || from >= tracks.length || to >= tracks.length || from === to) return;
-  const currentId = idx >= 0 ? tracks[idx].id : null;
-  const [moved] = tracks.splice(from, 1);
-  tracks.splice(to, 0, moved);
-  idx = currentId == null ? -1 : tracks.findIndex(t => t.id === currentId);
-  await saveOrder();
-  render();
-}
 $('clear').onclick = async () => {
   if (!tracks.length || !confirm('すべての曲を削除しますか？')) return;
-  try { await tx('readwrite', s => s.clear()); } catch(_) {}
-  tracks = []; idx = -1; audio.pause(); audio.removeAttribute('src'); info(); render();
+  try { await tx('tracks', 'readwrite', s => s.clear()); } catch(_) {}
+  tracks = []; idx = -1; audio.pause(); audio.removeAttribute('src'); info();
+  await saveOrder(); render();
+  $('queueStatus').textContent = 'すべての曲を削除しました。';
 };
+
+async function moveTrack(from, to, focusDirection){
+  if (from < 0 || to < 0 || from >= tracks.length || to >= tracks.length || from === to) return;
+  const movedTrack = tracks[from];
+  const playingId = idx >= 0 ? tracks[idx].id : null;
+  tracks.splice(from, 1);
+  tracks.splice(to, 0, movedTrack);
+  idx = playingId == null ? -1 : tracks.findIndex(t => t.id === playingId);
+  await saveOrder();
+  render();
+  $('queueStatus').textContent = `「${movedTrack.name}」を${to + 1}番目に移動しました。`;
+  const focusButton = document.querySelector(`[data-track-id="${CSS.escape(String(movedTrack.id))}"] .${focusDirection || 'move-up'}`);
+  if (focusButton) focusButton.focus();
+}
 
 /* ---- 再生制御 ---- */
 function go(i, autoplay = true){
@@ -204,48 +224,34 @@ function render(){
   }
   tracks.forEach((t, i) => {
     const li = document.createElement('li');
-    li.draggable = true;
-    li.dataset.index = i;
+    li.dataset.trackId = String(t.id);
     if (i === idx) li.className = 'cur';
 
     const up = document.createElement('button');
-    up.className = 'move'; up.textContent = '↑'; up.title = '上へ移動';
-    up.setAttribute('aria-label', t.name + 'を上へ移動');
+    up.type = 'button'; up.className = 'move move-up';
+    up.textContent = '上へ';
+    up.setAttribute('aria-label', `${t.name}を上へ移動`);
+    up.title = `${t.name}を1つ上へ移動`;
     up.disabled = i === 0;
-    up.onclick = () => moveTrack(i, i - 1);
+    up.onclick = () => moveTrack(i, i - 1, 'move-up');
 
     const down = document.createElement('button');
-    down.className = 'move'; down.textContent = '↓'; down.title = '下へ移動';
-    down.setAttribute('aria-label', t.name + 'を下へ移動');
+    down.type = 'button'; down.className = 'move move-down';
+    down.textContent = '下へ';
+    down.setAttribute('aria-label', `${t.name}を下へ移動`);
+    down.title = `${t.name}を1つ下へ移動`;
     down.disabled = i === tracks.length - 1;
-    down.onclick = () => moveTrack(i, i + 1);
+    down.onclick = () => moveTrack(i, i + 1, 'move-down');
 
     const b = document.createElement('button');
-    b.className = 't'; b.textContent = t.name; b.onclick = () => go(i);
+    b.type = 'button'; b.className = 't'; b.textContent = t.name;
+    b.setAttribute('aria-label', `${t.name}を再生`);
+    b.onclick = () => go(i);
 
     const x = document.createElement('button');
-    x.className = 'x'; x.textContent = '✕';
-    x.setAttribute('aria-label', t.name + ' を削除');
+    x.type = 'button'; x.className = 'x'; x.textContent = '削除';
+    x.setAttribute('aria-label', `${t.name}をキューから削除`);
     x.onclick = () => removeAt(i);
-
-    li.addEventListener('dragstart', e => {
-      li.classList.add('dragging');
-      e.dataTransfer.effectAllowed = 'move';
-      e.dataTransfer.setData('text/plain', String(i));
-    });
-    li.addEventListener('dragend', () => {
-      li.classList.remove('dragging');
-      ol.querySelectorAll('li').forEach(el => el.classList.remove('drop-target'));
-    });
-    li.addEventListener('dragover', e => {
-      e.preventDefault(); e.dataTransfer.dropEffect = 'move';
-      li.classList.add('drop-target');
-    });
-    li.addEventListener('dragleave', () => li.classList.remove('drop-target'));
-    li.addEventListener('drop', e => {
-      e.preventDefault(); li.classList.remove('drop-target');
-      moveTrack(Number(e.dataTransfer.getData('text/plain')), Number(li.dataset.index));
-    });
 
     li.append(up, down, b, x);
     ol.append(li);
