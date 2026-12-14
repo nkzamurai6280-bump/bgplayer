@@ -33,10 +33,15 @@ button:focus-visible,input:focus-visible,label:focus-within{outline:3px solid va
 .add input{position:absolute;opacity:0;width:1px;height:1px}
 .bar .count{margin-left:auto;color:var(--mute);font-size:.85rem}
 ol{list-style:none;margin:0;padding:0 12px 24px;overflow:auto;flex:1}
-li{display:flex;align-items:center;gap:6px;border-bottom:1px solid var(--line)}
-li .t{flex:1;text-align:left;border:0;border-radius:10px;padding:12px 8px;overflow-wrap:anywhere;min-height:48px}
+li{display:flex;align-items:center;gap:5px;border-bottom:1px solid var(--line);padding:4px 0}
+li.dragging{opacity:.45}
+li.drop-target{border-top:3px solid var(--acc)}
+li .t{flex:1;text-align:left;border:0;border-radius:10px;padding:10px 8px;overflow-wrap:anywhere;min-height:48px}
 li.cur .t{color:var(--acc);font-weight:700}
-li .x{border:0;color:var(--mute)}
+li .move{min-width:38px;width:38px;padding:0;border:0;color:var(--mute);font-size:1.05rem}
+li .move:disabled{opacity:.25;cursor:default}
+li .x{border:0;color:var(--mute);min-width:38px;width:38px;padding:0}
+.drag-hint{padding:0 20px 8px;color:var(--mute);font-size:.78rem}
 .empty{color:var(--mute);text-align:center;padding:32px 20px}
 </style>
 </head>
@@ -64,7 +69,8 @@ li .x{border:0;color:var(--mute)}
   <button id="clear">すべて削除</button>
   <span class="count" id="count"></span>
 </div>
-<ol id="list"></ol>
+<div class="drag-hint">曲の順番は「↑」「↓」で変更できます。PCでは曲をドラッグして並べ替えもできます。</div>
+<ol id="list" aria-label="再生キュー"></ol>
 <audio id="audio" preload="auto" playsinline></audio>
 
 <script>
@@ -82,11 +88,28 @@ const tx = async (mode, fn) => { const db = await dbp; return new Promise((res, 
   const t = db.transaction('tracks', mode), q = fn(t.objectStore('tracks'));
   t.oncomplete = () => res(q && q.result); t.onerror = () => rej(t.error); }); };
 
-async function load(){ try { tracks = (await tx('readonly', s => s.getAll())) || []; } catch(e){ tracks = []; } render(); }
+async function load(){
+  try {
+    tracks = (await tx('readonly', s => s.getAll())) || [];
+    tracks.sort((a,b) => (a.order ?? a.id) - (b.order ?? b.id));
+    await saveOrder();
+  } catch(e){ tracks = []; }
+  render();
+}
+async function saveOrder(){
+  try {
+    await tx('readwrite', s => {
+      tracks.forEach((track, i) => {
+        track.order = i;
+        s.put(track);
+      });
+    });
+  } catch(e) { console.warn('並び順を保存できませんでした', e); }
+}
 
 $('file').addEventListener('change', async e => {
   for (const f of e.target.files) {
-    const rec = { name: f.name.replace(/\.[^.]+$/, ''), blob: f };
+    const rec = { name: f.name.replace(/\.[^.]+$/, ''), blob: f, order: tracks.length };
     try { rec.id = await tx('readwrite', s => s.add(rec)); } catch(_) { rec.id = Date.now() + Math.random(); }
     tracks.push(rec);
   }
@@ -97,8 +120,22 @@ $('file').addEventListener('change', async e => {
 async function removeAt(i){
   const [r] = tracks.splice(i, 1);
   try { await tx('readwrite', s => s.delete(r.id)); } catch(_) {}
-  if (i === idx) { audio.pause(); audio.removeAttribute('src'); idx = -1; info(); }
-  else if (i < idx) idx--;
+  if (i === idx) {
+    audio.pause(); audio.removeAttribute('src'); idx = -1;
+    if (tracks.length) go(Math.min(i, tracks.length - 1), false);
+    else info();
+  } else if (i < idx) idx--;
+  await saveOrder();
+  render();
+}
+
+async function moveTrack(from, to){
+  if (from < 0 || to < 0 || from >= tracks.length || to >= tracks.length || from === to) return;
+  const currentId = idx >= 0 ? tracks[idx].id : null;
+  const [moved] = tracks.splice(from, 1);
+  tracks.splice(to, 0, moved);
+  idx = currentId == null ? -1 : tracks.findIndex(t => t.id === currentId);
+  await saveOrder();
   render();
 }
 $('clear').onclick = async () => {
@@ -157,12 +194,61 @@ function info(){
 function render(){
   const ol = $('list'); ol.textContent = '';
   $('count').textContent = tracks.length ? tracks.length + '曲' : '';
-  if (!tracks.length) { ol.innerHTML = '<div class="empty">まだ曲がありません。「ファイルを追加」から複数選べます。</div>'; return; }
+  if (!tracks.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'まだ曲がありません。「ファイルを追加」から複数選べます。';
+    ol.append(empty);
+    info();
+    return;
+  }
   tracks.forEach((t, i) => {
-    const li = document.createElement('li'); if (i === idx) li.className = 'cur';
-    const b = document.createElement('button'); b.className = 't'; b.textContent = t.name; b.onclick = () => go(i);
-    const x = document.createElement('button'); x.className = 'x'; x.textContent = '✕'; x.setAttribute('aria-label', t.name + ' を削除'); x.onclick = () => removeAt(i);
-    li.append(b, x); ol.append(li);
+    const li = document.createElement('li');
+    li.draggable = true;
+    li.dataset.index = i;
+    if (i === idx) li.className = 'cur';
+
+    const up = document.createElement('button');
+    up.className = 'move'; up.textContent = '↑'; up.title = '上へ移動';
+    up.setAttribute('aria-label', t.name + 'を上へ移動');
+    up.disabled = i === 0;
+    up.onclick = () => moveTrack(i, i - 1);
+
+    const down = document.createElement('button');
+    down.className = 'move'; down.textContent = '↓'; down.title = '下へ移動';
+    down.setAttribute('aria-label', t.name + 'を下へ移動');
+    down.disabled = i === tracks.length - 1;
+    down.onclick = () => moveTrack(i, i + 1);
+
+    const b = document.createElement('button');
+    b.className = 't'; b.textContent = t.name; b.onclick = () => go(i);
+
+    const x = document.createElement('button');
+    x.className = 'x'; x.textContent = '✕';
+    x.setAttribute('aria-label', t.name + ' を削除');
+    x.onclick = () => removeAt(i);
+
+    li.addEventListener('dragstart', e => {
+      li.classList.add('dragging');
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', String(i));
+    });
+    li.addEventListener('dragend', () => {
+      li.classList.remove('dragging');
+      ol.querySelectorAll('li').forEach(el => el.classList.remove('drop-target'));
+    });
+    li.addEventListener('dragover', e => {
+      e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+      li.classList.add('drop-target');
+    });
+    li.addEventListener('dragleave', () => li.classList.remove('drop-target'));
+    li.addEventListener('drop', e => {
+      e.preventDefault(); li.classList.remove('drop-target');
+      moveTrack(Number(e.dataTransfer.getData('text/plain')), Number(li.dataset.index));
+    });
+
+    li.append(up, down, b, x);
+    ol.append(li);
   });
   info();
 }
